@@ -1,0 +1,22 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local video exports, background images, and source footage.
+/exports/
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.heic
+*.HEIC
+
+# Local credentials and editor files.
+cloak_*.log
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
