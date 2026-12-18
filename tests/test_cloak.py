@@ -38,6 +38,25 @@ class CloakTests(unittest.TestCase):
         self.assertTrue(np.any((alpha > 0) & (alpha < 1)))
         self.assertTrue(np.isfinite(alpha).all())
 
+    def test_outline_box_from_face_scales_and_offsets(self):
+        face = np.array([100, 50, 200, 200], np.float32)
+        box = app.outline_box_from_face(face, np.array([1.5, 1.4]),
+                                        np.array([0.0, -0.1]))
+        np.testing.assert_allclose(box, [50, -10, 300, 280], atol=1e-5)
+
+    def test_map_points_box_moves_and_scales(self):
+        points = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], np.float32)
+        mapped = app.map_points_box(points, np.array([0, 0, 10, 10]),
+                                    np.array([100, 50, 20, 20]))
+        np.testing.assert_allclose(
+            mapped, [[100, 50], [120, 50], [120, 70], [100, 70]], atol=1e-5)
+
+    def test_closed_contour_smoothing_rounds_corners(self):
+        points = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], np.float32)
+        smoothed = app.smooth_closed_points(points, passes=1)
+        np.testing.assert_allclose(smoothed[1], [7.5, 2.5], atol=1e-5)
+        self.assertEqual(smoothed.shape, points.shape)
+
     def test_composite_blend_and_shape_validation(self):
         frame = np.zeros((4, 4, 3), np.uint8)
         background = np.full_like(frame, 200)
@@ -98,7 +117,7 @@ class AppTests(unittest.TestCase):
         frame = np.full((120, 160, 3), (100, 40, 20), np.uint8)
         frame[:, :80] = (30, 20, 10)
         camera.read.return_value = (True, frame)
-        for name in ("namedWindow", "resizeWindow", "destroyWindow"):
+        for name in ("namedWindow", "resizeWindow", "destroyWindow", "setMouseCallback"):
             stack.enter_context(patch.object(cv2, name))
         stack.enter_context(patch.object(app, "chip"))
         show = stack.enter_context(patch.object(cv2, "imshow"))
@@ -131,7 +150,8 @@ class AppTests(unittest.TestCase):
             camera.read.side_effect = [(True, background), (True, cloth)]
             keys.side_effect = [-1, ord("q")]
             blend = stack.enter_context(patch.object(app, "composite", wraps=app.composite))
-            self.assertEqual(app.run(["--countdown", "0", "--samples", "1"]), 0)
+            self.assertEqual(app.run(["--detect", "cloth", "--countdown", "0",
+                                      "--samples", "1"]), 0)
             self.assertEqual(blend.call_count, 2)
             np.testing.assert_array_equal(blend.call_args.args[1], cv2.flip(background, 1))
             self.assertEqual(blend.call_args.args[2].min(), 1)
@@ -166,7 +186,8 @@ class AppTests(unittest.TestCase):
                     camera.read.return_value = (False, None)
                 else:
                     stack.enter_context(patch.object(app, "cloth_alpha", side_effect=RuntimeError("test error")))
-                self.assertEqual(app.run([]), 1)
+                run_args = ["--detect", "cloth"] if failure == "processing" else []
+                self.assertEqual(app.run(run_args), 1)
                 camera.release.assert_called_once()
                 destroy.assert_called_once()
 

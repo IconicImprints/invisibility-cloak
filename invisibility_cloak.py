@@ -42,6 +42,22 @@ def face_alpha(frame, detector):
     return cv2.GaussianBlur(alpha, (21, 21), 0)
 
 
+def detect_face_box(gray, detector, max_width=384):
+    """Largest frontal face box in full-resolution coordinates, or None."""
+    if detector is None:
+        return None
+    h, w = gray.shape
+    scale = min(1.0, max_width / w)
+    small = (cv2.resize(gray, (max(1, round(w * scale)), max(1, round(h * scale))))
+             if scale < 1 else gray)
+    faces = detector.detectMultiScale(small, scaleFactor=1.05, minNeighbors=3,
+                                      minSize=(16, 16))
+    if not len(faces):
+        return None
+    x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+    return np.array([x / scale, y / scale, fw / scale, fh / scale], dtype=np.float32)
+
+
 def track_alpha(shape, bbox):
     """Soft alpha mask covering a tracked box, plus ellipse params for the outline."""
     h, w = shape[:2]
@@ -67,6 +83,44 @@ def polygon_samples(points, step=14):
             t = j / parts
             out.append((ax + (bx - ax) * t, ay + (by - ay) * t))
     return out
+
+
+def smooth_closed_points(points, passes=2):
+    """Smooth an ordered closed contour without shrinking it noticeably."""
+    pts = np.asarray(points, dtype=np.float32)
+    if len(pts) < 3:
+        return pts
+    for _ in range(passes):
+        pts = pts * 0.5 + (np.roll(pts, 1, axis=0)
+                           + np.roll(pts, -1, axis=0)) * 0.25
+    return pts
+
+
+def bbox_of_points(points):
+    """Float bounding box [x, y, w, h] for an (N, 2) point array."""
+    pts = np.asarray(points, dtype=np.float32)
+    x0, y0 = pts.min(axis=0)
+    x1, y1 = pts.max(axis=0)
+    return np.array([x0, y0, x1 - x0 + 1, y1 - y0 + 1], dtype=np.float32)
+
+
+def map_points_box(points, src_box, dst_box):
+    """Map points from one bounding box into another."""
+    sx = dst_box[2] / max(src_box[2], 1.0)
+    sy = dst_box[3] / max(src_box[3], 1.0)
+    matrix = np.array([[sx, 0, dst_box[0] - sx * src_box[0]],
+                       [0, sy, dst_box[1] - sy * src_box[1]]], dtype=np.float32)
+    return cv2.transform(np.asarray(points, dtype=np.float32).reshape(-1, 1, 2),
+                         matrix).reshape(-1, 2)
+
+
+def outline_box_from_face(face_box, anchor_scale, center_offset):
+    """Convert a face box into the larger box that contains the drawn outline."""
+    fw, fh = face_box[2], face_box[3]
+    ow, oh = fw * anchor_scale[0], fh * anchor_scale[1]
+    cx = face_box[0] + fw / 2 + center_offset[0] * fw
+    cy = face_box[1] + fh / 2 + center_offset[1] * fh
+    return np.array([cx - ow / 2, cy - oh / 2, ow, oh], dtype=np.float32)
 
 
 def outline_alpha(shape, points):
@@ -207,7 +261,7 @@ def run(argv=None):
         camera.set(cv2.CAP_PROP_FPS, 30)
         camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         detector = None
-        if args.detect == "face":
+        if args.detect in ("face", "draw"):
             cascade = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             detector = cv2.CascadeClassifier(cascade)
             if detector.empty():
@@ -229,9 +283,14 @@ def run(argv=None):
         selection_offered = False
         track_lost = False
         outline = None
-        draw_samples = None
-        draw_prev_gray = None
-        draw_outline = None
+        draw_template_points = None
+        draw_template_bbox = None
+        draw_bbox = None
+        draw_anchor_scale = None
+        draw_center_offset = None
+        draw_last_target = None
+        draw_bbox_vel = None
+        draw_misses = 0
         previous, fps = time.perf_counter(), 0.0
         if args.detect == "draw":
             print("Automatic setup: step out of frame until READY appears. "
@@ -264,45 +323,49 @@ def run(argv=None):
                 capture.start(now)
             capture.update(frame, now)
             outline = None
-            draw_outline = None
             if args.detect == "draw":
                 ready = capture.background is not None and not capture.active
                 alpha = np.zeros(frame.shape[:2], dtype=np.float32)
                 if ready and draw_state["phase"] == "select":
                     fh, fw = frame.shape[:2]
-                    try:
-                        rx, ry, rw, rh = cv2.getWindowImageRect(WINDOW)
-                    except cv2.error:
-                        rx, ry, rw, rh = 0, 0, fw, fh
                     for mx, my in draw_state["clicks"]:
-                        if rw > 0 and rh > 0:
-                            ix = int(round((mx - rx) * fw / rw))
-                            iy = int(round((my - ry) * fh / rh))
-                            if 0 <= ix < fw and 0 <= iy < fh:
-                                draw_state["points"].append((ix, iy))
+                        ix = int(round(mx))
+                        iy = int(round(my))
+                        if 0 <= ix < fw and 0 <= iy < fh:
+                            draw_state["points"].append((ix, iy))
                     draw_state["clicks"].clear()
                 elif (ready and draw_state["phase"] == "tracking"
-                      and draw_samples is not None):
+                      and draw_template_points is not None):
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    if draw_prev_gray is None or draw_prev_gray.shape != gray.shape:
-                        draw_prev_gray = gray
+                    face_box = detect_face_box(gray, detector)
+                    if face_box is not None:
+                        target = outline_box_from_face(
+                            face_box, draw_anchor_scale, draw_center_offset)
+                        if draw_last_target is not None:
+                            inst = target - draw_last_target
+                            draw_bbox_vel = (inst if draw_bbox_vel is None
+                                             else draw_bbox_vel * 0.6 + inst * 0.4)
+                        draw_last_target = target.copy()
+                        draw_bbox = (draw_template_bbox.copy() if draw_bbox is None
+                                     else draw_bbox * 0.45 + target * 0.55)
+                        draw_misses = 0
+                        updated = map_points_box(
+                            draw_template_points, draw_template_bbox, draw_bbox)
+                        alpha = outline_alpha(
+                            frame.shape, smooth_closed_points(updated))
+                        track_lost = False
                     else:
-                        p1, status, _ = cv2.calcOpticalFlowPyrLK(
-                            draw_prev_gray, gray,
-                            np.asarray(draw_samples, dtype=np.float32)
-                            .reshape(-1, 1, 2), None)
-                        pts = p1.reshape(-1, 2)[status.ravel() == 1]
-                        inside = ((pts[:, 0] >= 0) & (pts[:, 0] < gray.shape[1])
-                                  & (pts[:, 1] >= 0) & (pts[:, 1] < gray.shape[0]))
-                        pts = pts[inside]
-                        if len(pts) >= 3:
-                            draw_samples = pts
-                            alpha = outline_alpha(frame.shape, pts)
-                            draw_outline = pts
-                            track_lost = False
+                        draw_misses += 1
+                        if draw_bbox is not None and draw_misses < 90:
+                            if draw_misses <= 8 and draw_bbox_vel is not None:
+                                draw_bbox = draw_bbox + draw_bbox_vel
+                            updated = map_points_box(
+                                draw_template_points, draw_template_bbox, draw_bbox)
+                            alpha = outline_alpha(
+                                frame.shape, smooth_closed_points(updated))
+                            track_lost = draw_misses > 15
                         else:
                             track_lost = True
-                        draw_prev_gray = gray
             elif args.detect == "track":
                 ready = capture.background is not None and not capture.active
                 if ready and tracker is None and not selection_offered:
@@ -331,10 +394,6 @@ def run(argv=None):
             if outline is not None:
                 cv2.ellipse(output, outline[0], outline[1], 0, 0, 360,
                             MINT, 2, cv2.LINE_AA)
-            if draw_outline is not None:
-                cv2.polylines(output, [draw_outline.astype(np.int32)
-                                       .reshape(-1, 1, 2)], True, MINT, 2,
-                              cv2.LINE_AA)
             if (args.detect == "draw" and draw_state["phase"] == "select"
                     and capture.background is not None and not capture.active):
                 pts = draw_state["points"]
@@ -382,8 +441,31 @@ def run(argv=None):
             elif (args.detect == "draw" and draw_state["phase"] == "select"
                   and key in (13, 32) and len(draw_state["points"]) >= 3):
                 draw_state["phase"] = "tracking"
-                draw_samples = polygon_samples(draw_state["points"])
-                draw_prev_gray = None
+                draw_template_points = np.asarray(
+                    polygon_samples(draw_state["points"]), dtype=np.float32)
+                draw_template_bbox = bbox_of_points(draw_template_points)
+                face_box = detect_face_box(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                                           detector)
+                if face_box is not None:
+                    fw, fh = face_box[2], face_box[3]
+                    draw_anchor_scale = np.array(
+                        [draw_template_bbox[2] / max(fw, 1),
+                         draw_template_bbox[3] / max(fh, 1)], dtype=np.float32)
+                    tpl_center = np.array(
+                        [draw_template_bbox[0] + draw_template_bbox[2] / 2,
+                         draw_template_bbox[1] + draw_template_bbox[3] / 2],
+                        dtype=np.float32)
+                    face_center = np.array([face_box[0] + fw / 2,
+                                            face_box[1] + fh / 2], dtype=np.float32)
+                    draw_center_offset = ((tpl_center - face_center)
+                                          / np.array([fw, fh], dtype=np.float32))
+                else:
+                    draw_anchor_scale = np.array([1.45, 1.45], dtype=np.float32)
+                    draw_center_offset = np.array([0.0, -0.08], dtype=np.float32)
+                draw_bbox = draw_template_bbox.copy()
+                draw_last_target = None
+                draw_bbox_vel = None
+                draw_misses = 0
                 track_lost = False
             elif (args.detect == "draw" and draw_state["phase"] == "select"
                   and key == 8 and draw_state["points"]):
@@ -394,8 +476,14 @@ def run(argv=None):
                 draw_state["phase"] = "select"
                 draw_state["points"].clear()
                 draw_state["clicks"].clear()
-                draw_samples = None
-                draw_prev_gray = None
+                draw_template_points = None
+                draw_template_bbox = None
+                draw_bbox = None
+                draw_anchor_scale = None
+                draw_center_offset = None
+                draw_last_target = None
+                draw_bbox_vel = None
+                draw_misses = 0
                 track_lost = False
             elif key in (ord("m"), ord("M")):
                 show_mask = not show_mask
